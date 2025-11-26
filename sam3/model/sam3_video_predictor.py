@@ -48,9 +48,12 @@ class Sam3VideoPredictor:
                 strict_state_dict_loading=strict_state_dict_loading,
                 apply_temporal_disambiguation=apply_temporal_disambiguation,
             )
-            .cuda()
-            .eval()
         )
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            self.model = self.model.to("xpu")
+        elif torch.cuda.is_available():
+            self.model = self.model.cuda()
+        self.model = self.model.eval()
 
     @torch.inference_mode()
     def handle_request(self, request):
@@ -265,21 +268,36 @@ class Sam3VideoPredictor:
             f"'{session_id}' ({session['state']['num_frames']} frames)"
             for session_id, session in self._ALL_INFERENCE_STATES.items()
         ]
-        session_stats_str = (
-            f"live sessions: [{', '.join(live_session_strs)}], GPU memory: "
-            f"{torch.cuda.memory_allocated() // 1024**2} MiB used and "
-            f"{torch.cuda.memory_reserved() // 1024**2} MiB reserved"
-            f" (max over time: {torch.cuda.max_memory_allocated() // 1024**2} MiB used "
-            f"and {torch.cuda.max_memory_reserved() // 1024**2} MiB reserved)"
-        )
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            session_stats_str = (
+                f"live sessions: [{', '.join(live_session_strs)}], XPU memory: "
+                f"{torch.xpu.memory_allocated() // 1024**2} MiB used and "
+                f"{torch.xpu.memory_reserved() // 1024**2} MiB reserved"
+                f" (max over time: {torch.xpu.max_memory_allocated() // 1024**2} MiB used "
+                f"and {torch.xpu.max_memory_reserved() // 1024**2} MiB reserved)"
+            )
+        else:
+            session_stats_str = (
+                f"live sessions: [{', '.join(live_session_strs)}], GPU memory: "
+                f"{torch.cuda.memory_allocated() // 1024**2} MiB used and "
+                f"{torch.cuda.memory_reserved() // 1024**2} MiB reserved"
+                f" (max over time: {torch.cuda.max_memory_allocated() // 1024**2} MiB used "
+                f"and {torch.cuda.max_memory_reserved() // 1024**2} MiB reserved)"
+            )
         return session_stats_str
 
     def _get_torch_and_gpu_properties(self):
         """Get a string for PyTorch and GPU properties (for logging and debugging)."""
-        torch_and_gpu_str = (
-            f"torch: {torch.__version__} with CUDA arch {torch.cuda.get_arch_list()}, "
-            f"GPU device: {torch.cuda.get_device_properties(torch.cuda.current_device())}"
-        )
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            torch_and_gpu_str = (
+                f"torch: {torch.__version__}, "
+                f"XPU device: {torch.xpu.get_device_properties(torch.xpu.current_device())}"
+            )
+        else:
+            torch_and_gpu_str = (
+                f"torch: {torch.__version__} with CUDA arch {torch.cuda.get_arch_list()}, "
+                f"GPU device: {torch.cuda.get_device_properties(torch.cuda.current_device())}"
+            )
         return torch_and_gpu_str
 
     def shutdown(self):
@@ -291,14 +309,20 @@ class Sam3VideoPredictorMultiGPU(Sam3VideoPredictor):
     def __init__(self, *model_args, gpus_to_use=None, **model_kwargs):
         if gpus_to_use is None:
             # if not specified, use only the current GPU by default
-            gpus_to_use = [torch.cuda.current_device()]
+            if hasattr(torch, "xpu") and torch.xpu.is_available():
+                gpus_to_use = [torch.xpu.current_device()]
+            else:
+                gpus_to_use = [torch.cuda.current_device()]
 
         IS_MAIN_PROCESS = os.getenv("IS_MAIN_PROCESS", "1") == "1"
         if IS_MAIN_PROCESS:
             gpus_to_use = sorted(set(gpus_to_use))
             logger.info(f"using the following GPU IDs: {gpus_to_use}")
             assert len(gpus_to_use) > 0 and all(isinstance(i, int) for i in gpus_to_use)
-            assert all(0 <= i < torch.cuda.device_count() for i in gpus_to_use)
+            if hasattr(torch, "xpu") and torch.xpu.is_available():
+                assert all(0 <= i < torch.xpu.device_count() for i in gpus_to_use)
+            else:
+                assert all(0 <= i < torch.cuda.device_count() for i in gpus_to_use)
             os.environ["MASTER_ADDR"] = "localhost"
             os.environ["MASTER_PORT"] = f"{self._find_free_port()}"
             os.environ["RANK"] = "0"
@@ -308,8 +332,12 @@ class Sam3VideoPredictorMultiGPU(Sam3VideoPredictor):
         self.rank = int(os.environ["RANK"])
         self.world_size = int(os.environ["WORLD_SIZE"])
         self.rank_str = f"rank={self.rank} with world_size={self.world_size}"
-        self.device = torch.device(f"cuda:{self.gpus_to_use[self.rank]}")
-        torch.cuda.set_device(self.device)
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            self.device = torch.device(f"xpu:{self.gpus_to_use[self.rank]}")
+            torch.xpu.set_device(self.device)
+        else:
+            self.device = torch.device(f"cuda:{self.gpus_to_use[self.rank]}")
+            torch.cuda.set_device(self.device)
         self.has_shutdown = False
         if self.rank == 0:
             logger.info("\n\n\n\t*** START loading model on all ranks ***\n\n")
@@ -421,14 +449,18 @@ class Sam3VideoPredictorMultiGPU(Sam3VideoPredictor):
         # a short 3-min timeout to quickly detect any synchronization failures
         timeout_sec = int(os.getenv("SAM3_COLLECTIVE_OP_TIMEOUT_SEC", "180"))
         timeout = datetime.timedelta(seconds=timeout_sec)
+        backend = "xccl" if hasattr(torch, "xpu") and torch.xpu.is_available() else "nccl"
         torch.distributed.init_process_group(
-            backend="nccl",
+            backend=backend,
             init_method="env://",
             timeout=timeout,
             device_id=self.device,
         )
         # warm-up the NCCL process group by running a dummy all-reduce
-        tensor = torch.ones(1024, 1024).cuda()
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            tensor = torch.ones(1024, 1024).to("xpu")
+        else:
+            tensor = torch.ones(1024, 1024).cuda()
         torch.distributed.all_reduce(tensor)
         logger.debug(f"started NCCL process group on {rank=} with {world_size=}")
 

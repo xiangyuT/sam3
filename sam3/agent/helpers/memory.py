@@ -12,13 +12,13 @@ __all__ = ["retry_if_cuda_oom"]
 @contextmanager
 def _ignore_torch_cuda_oom():
     """
-    A context which ignores CUDA OOM exception from pytorch.
+    A context which ignores CUDA/XPU OOM exception from pytorch.
     """
     try:
         yield
     except RuntimeError as e:
         # NOTE: the string may change?
-        if "CUDA out of memory. " in str(e):
+        if "CUDA out of memory. " in str(e) or "out of memory" in str(e):
             pass
         else:
             raise
@@ -27,13 +27,13 @@ def _ignore_torch_cuda_oom():
 def retry_if_cuda_oom(func):
     """
     Makes a function retry itself after encountering
-    pytorch's CUDA OOM error.
-    It will first retry after calling `torch.cuda.empty_cache()`.
+    pytorch's CUDA/XPU OOM error.
+    It will first retry after calling `torch.cuda.empty_cache()` or `torch.xpu.empty_cache()`.
 
     If that still fails, it will then retry by trying to convert inputs to CPUs.
     In this case, it expects the function to dispatch to CPU implementation.
     The return values may become CPU tensors as well and it's user's
-    responsibility to convert it back to CUDA tensor if needed.
+    responsibility to convert it back to CUDA/XPU tensor if needed.
 
     Args:
         func: a stateless callable that takes tensor-like objects as arguments
@@ -57,7 +57,7 @@ def retry_if_cuda_oom(func):
 
     def maybe_to_cpu(x):
         try:
-            like_gpu_tensor = x.device.type == "cuda" and hasattr(x, "to")
+            like_gpu_tensor = (x.device.type == "cuda" or x.device.type == "xpu") and hasattr(x, "to")
         except AttributeError:
             like_gpu_tensor = False
         if like_gpu_tensor:
@@ -71,14 +71,17 @@ def retry_if_cuda_oom(func):
             return func(*args, **kwargs)
 
         # Clear cache and retry
-        torch.cuda.empty_cache()
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            torch.xpu.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         with _ignore_torch_cuda_oom():
             return func(*args, **kwargs)
 
         # Try on CPU. This slows down the code significantly, therefore print a notice.
         logger = logging.getLogger(__name__)
         logger.info(
-            "Attempting to copy inputs of {} to CPU due to CUDA OOM".format(str(func))
+            "Attempting to copy inputs of {} to CPU due to CUDA/XPU OOM".format(str(func))
         )
         new_args = (maybe_to_cpu(x) for x in args)
         new_kwargs = {k: maybe_to_cpu(v) for k, v in kwargs.items()}
